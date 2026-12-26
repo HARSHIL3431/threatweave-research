@@ -1,0 +1,1116 @@
+% =====================================================================
+% ThreatWeave_Mentor_Draft_v2.tex
+% Mentor-review draft, documentation-only revision, 2026-10-17.
+% Self-contained (thebibliography; no external .bib, no figures).
+% Evidence labels used inline: [VERIFIED], [DESCRIPTIVE ONLY],
+% [PRELIMINARY], [BLOCKED], [UNSUPPORTED].
+% This file was created as a new artifact; the original draft
+% (ThreatWeave_Mentor_Draft.tex) does not exist in the repository.
+% =====================================================================
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{amsmath}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue}
+\urlstyle{same}
+
+\newcommand{\evid}[1]{\textbf{[#1]}}
+\newcommand{\pth}[1]{\texttt{#1}}
+
+\title{ThreatWeave: Log Anomaly Detection with Evidence-Grounded Incident Reports:\\
+A Documentation-Stage Manuscript for Mentor Review}
+\author{[Author name(s) --- placeholder]\\
+[Affiliation placeholder]\\
+\texttt{[corresponding email placeholder]}}
+\date{Mentor-review draft v2 --- 17 October 2026\\
+\normalsize Status: structurally complete; not a completed or validated study}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+ThreatWeave is a research prototype that chains a frozen unsupervised intrusion
+detector with retrieval over the MITRE ATT\&CK knowledge base and a
+large-language-model (LLM) incident-explanation surface, adding an isolated
+claim-verification endpoint that can abstain when retrieved evidence does not
+support an explanation. This manuscript reports the state of a work in
+progress. The detector, preprocessing pipeline, feature order, thresholds, and
+serving contract are frozen and hash-verified; an offline retrieval benchmark
+and a synthetic guard harness are recorded as regression controls; and a
+deterministic lexical claim verifier is implemented but disabled by default.
+None of these components has been scientifically validated as a whole. In
+particular, the central research question --- whether a calibrated
+detector-risk signal improves the reliability of incident explanations beyond
+retrieval-quality and answer-uncertainty policies --- is formulated but not
+tested: no calibrated risk signal exists, no human claim--evidence annotations
+have been adjudicated (0 of 42 queued records), the second-reviewer decision in
+the approval register is pending, and the confirmatory inference prerequisites
+are unmet. All numerical results presented here are descriptive measurements
+obtained on a single 2017 laboratory dataset (CICIDS2017) or on synthetic
+fixtures, are reported without confidence intervals unless a source artifact
+supplies them, and do not establish effectiveness, calibration, or deployment
+readiness. The contribution offered for mentor review is a documented system
+design, a frozen detector baseline with an auditable provenance chain, an
+offline retrieval and guard evaluation harness, and a traceable
+evidence-to-claim audit protocol.
+\end{abstract}
+
+\noindent\textbf{Keywords:} intrusion detection; Isolation Forest; CICIDS2017;
+retrieval-augmented generation; MITRE ATT\&CK; claim verification; selective
+abstention; evidence traceability; evaluation governance
+
+\section{Introduction and Motivation}
+
+Security operations centers face two compounding problems. First, anomaly
+detectors emit scores and alerts whose operational meaning depends heavily on
+thresholds, feature sets, and the traffic distribution on which they were
+tuned \cite{buczak2016survey}. Second, LLM-based assistants that summarize or
+explain alerts can produce fluent but unsupported statements, a failure mode
+widely documented in the language-model literature
+\cite{maynez2020faithfulness,manakul2023selfcheckgpt}. Combining the two
+systems inside one pipeline therefore compounds an already-studied risk: an
+uncalibrated detection signal can be narrated with uncalibrated confidence.
+
+ThreatWeave is an experimental prototype that attempts to bound this risk with
+explicit engineering controls: a frozen anomaly detector whose score semantics
+and thresholds are recorded and regression-tested; a retrieval layer that
+grounds explanations in MITRE ATT\&CK technique descriptions; a validation
+layer that rejects explanations failing grounding rules; and an isolated
+claim-verification endpoint that classifies individual claims against supplied
+evidence and can abstain. The motivation is not to claim that these controls
+work, but to build a system in which each control is separately inspectable
+and in which the question of whether they improve explanation reliability can
+be posed and, eventually, tested.
+
+This manuscript is written at the documentation stage of the project. Its
+purpose is mentor review: to present the implemented system, the frozen
+experimental record, the evaluation designs that exist on paper, and an honest
+account of what remains untested. Throughout the text, claims carry explicit
+evidence labels:
+\evid{VERIFIED} (directly supported by an inspected artifact),
+\evid{DESCRIPTIVE ONLY} (an observed measurement that does not support a
+broader conclusion),
+\evid{PRELIMINARY} (evidence exists but validity or reproducibility
+conditions are unresolved),
+\evid{BLOCKED} (validation depends on missing evidence, an uncompleted
+prerequisite, or an approval that is not in force), and
+\evid{UNSUPPORTED} (the available evidence does not substantiate the claim).
+
+\section{Research Problem and Objectives}
+
+\subsection{Problem statement}
+
+LLM-generated cybersecurity explanations are consumed by analysts who cannot
+easily verify which statements follow from retrieved evidence, which follow
+from the detector output, and which are confabulated. Existing retrieval
+pipelines typically evaluate retrieval quality (does the retriever return
+relevant documents?) and answer quality (is the answer correct?) as separate
+axes, while the interaction between the detector's uncalibrated risk signal
+and the reliability of the resulting narrative is rarely evaluated.
+
+\subsection{Research question}
+
+The candidate research question, frozen in the project's preregistration
+draft (DRAFT-E) and reproduced here without endorsement of its testability
+today, is:
+
+\begin{quote}
+\emph{Does a calibrated detector-risk signal improve the reliability of
+cybersecurity incident explanations beyond retrieval-quality and
+answer-uncertainty policies?}
+\end{quote}
+
+\evid{BLOCKED} The question cannot currently be tested. A calibrated
+detector-risk signal does not exist in the system: raw anomaly scores are
+uncalibrated ranks explicitly labelled with an initial placeholder
+calibration, risk bands always report \texttt{unavailable}, and the support
+score is always \texttt{None} by design until a validated definition is
+recorded. The comparator policies (entropy-based and risk-adaptive) are
+themselves gated, and no human reliability labels exist. We therefore present
+the question as the study's framing hypothesis, not as a result.
+
+\subsection{Objectives}
+
+\begin{enumerate}
+  \item \textbf{O1 --- System construction.} Build an end-to-end prototype
+  (detection $\rightarrow$ retrieval $\rightarrow$ explanation $\rightarrow$
+  claim verification) with frozen, versioned components.
+  \evid{VERIFIED} as engineering work; \evid{BLOCKED} as scientific validation.
+  \item \textbf{O2 --- Characterize the frozen detector.} Report the
+  behaviour of the frozen Isolation Forest baseline on the CICIDS2017 splits,
+  including per-day and per-family results and known failure cases.
+  \evid{DESCRIPTIVE ONLY}.
+  \item \textbf{O3 --- Offline evaluation harnesses.} Provide deterministic
+  offline benchmarks for retrieval relevance and guard behaviour usable as
+  regression controls. \evid{VERIFIED} as harnesses; \evid{PRELIMINARY} as
+  quality measurements (synthetic labels).
+  \item \textbf{O4 --- Evaluate the central hypothesis.} Test whether a
+  calibrated risk signal improves explanation reliability under a
+  preregistered protocol with human-adjudicated claim--evidence labels.
+  \evid{BLOCKED} (see Sections~\ref{sec:eval} and~\ref{sec:limits}).
+\end{enumerate}
+
+\section{Related Work and Critical Comparison}
+
+The literature review is at an early stage. The project's research audit
+records that no screening matrix, PRISMA flow, or database-search record
+existed at the time of the last audit; the citations below were individually
+verified against publisher or preprint records for this draft
+(Section~\ref{sec:refs} and the accompanying literature-verification table),
+but they do not constitute a systematic review, and no claim of novelty is
+made on the basis of it.
+
+\subsection{Intrusion detection datasets and classical baselines}
+
+CICIDS2017 was introduced by Sharafaldin et al.~\cite{sharafaldin2018} as a
+five-day intrusion dataset with flow-level features and labelled attack
+scenarios; it has since become a standard benchmark, alongside a substantial
+methodological literature on supervised and unsupervised intrusion detection
+\cite{buczak2016survey}. Isolation Forest \cite{liu2008isolation} remains a
+widely used unsupervised baseline because of its simplicity and absence of
+supervision requirements. ThreatWeave's detector component instantiates this
+baseline in a frozen form: no retraining, threshold, or feature changes are
+permitted without separate approval. Our detector results (Section
+\ref{sec:results}) must be read as a characterization of one frozen model on
+one 2017 laboratory dataset, not as a contribution to detector accuracy.
+
+\subsection{Log and sequence anomaly detection}
+
+A complementary line of work detects anomalies in system logs rather than in
+network flows: DeepLog models log sequences with recurrent networks
+\cite{du2017deeplog}, LogAnomaly performs unsupervised sequential and
+quantitative anomaly detection over unstructured logs \cite{meng2019loganomaly},
+and LogBERT applies a transformer objective to log sequences
+\cite{guo2021logbert}. These approaches target a different data modality
+(application logs) from the one used in this project (network flow records).
+They are relevant here because they demonstrate that anomaly detection quality
+depends on the input representation and that reported performance is
+dataset-specific --- a caution we apply to our own flow-based results.
+
+\subsection{Retrieval-augmented generation and cybersecurity QA}
+
+Retrieval-augmented generation (RAG) couples a parametric language model with
+a non-parametric index to improve factual grounding and provenance
+\cite{lewis2020rag}, and has been organized into naive, advanced, and modular
+variants in a recent survey \cite{gao2023ragsurvey}. Evaluation frameworks
+such as Ragas propose reference-free metrics over retrieval relevance,
+faithfulness, and answer quality \cite{es2023ragas}. In cybersecurity
+specifically, recent preprints and conference papers apply RAG to threat
+knowledge and question answering: MoRSE uses parallel retrievers over
+multi-dimensional security knowledge \cite{simoni2024morse}, and CyberRAG
+combines document retrieval with an ontology knowledge graph to constrain
+answers \cite{zhao2024cyberrag}. ThreatWeave differs from these systems in
+two respects that are architectural rather than performance-based: its
+retrieval corpus is a fixed MITRE ATT\&CK technique index (697 documents) used
+for grounding explanations rather than open-domain question answering, and its
+output path includes an abstention-capable claim-verification stage. We make
+no claim that these differences constitute an improvement; no head-to-head
+evaluation exists.
+
+\subsection{Factuality, claim verification, and abstention}
+
+Fine-grained evaluation of generated text has moved toward decomposing
+answers into atomic claims: FActScore computes the proportion of atomic facts
+supported by a reliable source \cite{min2023factscore}; Chain-of-Verification
+studies self-directed verification passes that reduce hallucination
+\cite{dhuliawala2023cove}; SelfCheckGPT detects inconsistency by sampling
+without an external database \cite{manakul2023selfcheckgpt}; and scientific
+claim-verification systems classify claims against retrieved evidence
+\cite{wadden2020factfiction}. Faithfulness failures in generation are
+well documented \cite{maynez2020faithfulness}. On the uncertainty side,
+black-box confidence-elicitation methods are known to be overconfident and to
+degrade on professional-domain tasks \cite{xiong2024uncertainty}, which is a
+direct caution for answer-uncertainty policies in security analysis.
+
+ThreatWeave's claim-verification stage follows the decompose-then-verify
+pattern of this literature, but with an important limitation: the implemented
+verifier is a deterministic lexical heuristic, explicitly documented as
+``a baseline heuristic, not semantic proof.'' Semantic (natural-language
+inference) verification is specified but not implemented or validated.
+
+\subsection{Comparison summary}
+
+\begin{table}[htbp]
+\centering
+\caption{Critical comparison of adjacent lines of work with ThreatWeave.
+``Evaluation evidence'' describes what the cited works demonstrate, not what
+ThreatWeave demonstrates.}
+\label{tab:related}
+\small
+\begin{tabular}{p{3.1cm}p{3.6cm}p{3.4cm}p{3.4cm}}
+\toprule
+Line of work & Typical input & Evaluation evidence in cited work &
+ThreatWeave relationship \\
+\midrule
+Flow-based IDS \cite{sharafaldin2018,buczak2016survey} & Network flow
+features & Dataset construction; supervised/unsupervised detector surveys &
+Same data modality; frozen Isolation Forest baseline \\
+\addlinespace
+Log-based anomaly detection \cite{du2017deeplog,meng2019loganomaly,guo2021logbert}
+& System log sequences & Sequence-model accuracy on log corpora & Different
+modality; informs our dataset-specificity caveats \\
+\addlinespace
+Cybersecurity RAG/QA \cite{simoni2024morse,zhao2024cyberrag} & Security text,
+knowledge bases & Answer relevance/correctness on security question sets &
+Same grounding motivation; fixed ATT\&CK index; no comparative evaluation \\
+\addlinespace
+Claim verification and abstention \cite{min2023factscore,wadden2020factfiction,dhuliawala2023cove}
+& Generated text + evidence source & Claim-level support accuracy on
+annotated corpora & Same decompose-verify pattern; lexical verifier only;
+no annotations yet \\
+\addlinespace
+Uncertainty policies \cite{xiong2024uncertainty} & Model outputs &
+Calibration/failure-prediction benchmarks & Comparator policy class
+(ungated today); overconfidence documented \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Research Gap and Research Question}
+
+\subsection{Preliminary gap statement}
+
+\evid{PRELIMINARY} The gap we can defensibly articulate is this: existing
+work evaluates retrieval quality, answer faithfulness, and detector accuracy
+as separate concerns, while the interaction between an upstream detector's
+risk signal and the downstream reliability of generated incident explanations
+is, to the best of our current (non-systematic) knowledge, not directly
+evaluated in the works we inspected. This statement is preliminary for two
+reasons. First, no systematic literature search has been executed or
+documented, so absence of an identical study in our sample is not evidence of
+absence in the field. Second, the gap only becomes a research opportunity if a
+calibrated risk signal can be constructed and validated, which is precisely
+the blocked step.
+
+\subsection{Restated research question and sub-questions}
+
+\begin{itemize}
+  \item \textbf{RQ (framing, BLOCKED for testing):} Does a calibrated
+  detector-risk signal improve the reliability of cybersecurity incident
+  explanations beyond retrieval-quality and answer-uncertainty policies?
+  \item \textbf{RQ1 (feasibility):} Can an anomaly-score-to-risk mapping be
+  defined, calibrated on data separate from held-out evaluation, and shown to
+  be valid? \evid{BLOCKED} --- no support-score definition exists and
+  calibration is gated.
+  \item \textbf{RQ2 (measurement):} Under human-adjudicated claim--evidence
+  labels, how reliable are explanations produced under different evidence
+  acquisition policies (A1, A2, A3, C, D, placebo)? \evid{BLOCKED} --- 0 of
+  42 adjudications recorded; policies A3, C, D and placebo are gated.
+  \item \textbf{RQ3 (descriptive):} What are the measured characteristics of
+  the frozen detector and of the offline retrieval and guard harnesses?
+  \evid{DESCRIPTIVE ONLY} --- answered in Section~\ref{sec:results}.
+\end{itemize}
+
+\section{System Architecture and ThreatWeave Workflow}
+
+\evid{VERIFIED} (as implemented code structure; recorded in the project
+implementation audit at repository HEAD
+\pth{e3f42256bb875e87be77b8064d6dc21a5a93b19e}, branch
+\pth{feature/claim-verification}).
+
+\begin{table}[htbp]
+\centering
+\caption{Implemented components and their validation status. ``Runtime
+enabled'' refers to the default configuration state of the prototype.}
+\label{tab:arch}
+\small
+\begin{tabular}{p{3.6cm}p{3.2cm}p{2.6cm}p{4.1cm}}
+\toprule
+Component & Implementation & Runtime enabled (default) & Validation status \\
+\midrule
+Detection API (E2 model, 60 features) & \pth{ml\_service.py},
+frozen artifact, hash-verified & Yes & Frozen + regression-tested;
+accuracy characterization \evid{DESCRIPTIVE ONLY} \\
+\addlinespace
+Retrieval (MITRE ATT\&CK index) & \pth{rag\_service.py},
+\pth{vector\_store.py}, FAISS inner-product top-$k$ & No (flag off) &
+Harness \evid{VERIFIED}; relevance quality \evid{PRELIMINARY} (synthetic
+labels) \\
+\addlinespace
+Explanation generation & \pth{llm\_service.py}, grounding-validation rules,
+provider abstraction & No (flag off) & \evid{BLOCKED} --- no real-LLM run
+executed \\
+\addlinespace
+Claim verification & \pth{verify.py} endpoint, lexical verifier v1 &
+No (returns 503) & Behavior \evid{VERIFIED}; accuracy claims \evid{BLOCKED} \\
+\addlinespace
+Abstention states & \pth{abstention.py} (six distinct states) &
+No (endpoint off) & Enumerated and tested; no reliability claim \\
+\addlinespace
+Risk bands / support score & \pth{risk\_band.py}, \pth{support\_score.py}
+& Always report \texttt{unavailable} & \evid{BLOCKED} by design until
+calibration exists \\
+\addlinespace
+Severity mapping & \pth{severity\_service.py} placeholder bands &
+Yes & \evid{PRELIMINARY} --- marked ``initial placeholder calibration'' \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Workflow}
+
+The runtime workflow, in order, is: (i)~a flow record is submitted to the
+detection endpoint, which applies the frozen preprocessing pipeline and the
+frozen Isolation Forest, returning a score computed as
+$- \texttt{score\_samples()}$ (larger values indicate greater anomaly) and a
+binary decision under the active operating point ($\text{score} \geq
+\text{threshold}$); (ii)~optionally, retrieved ATT\&CK techniques are
+attached; (iii)~optionally, an explanation is generated under grounding
+validation, which never runs inside the detection endpoint; (iv)~optionally,
+an already-generated explanation is submitted to the isolated claim
+verification endpoint together with its evidence, producing per-claim
+verdicts, an abstention state, and an evidence-grounded rewrite. The detector
+path never calls an LLM; this boundary is enforced in code and asserted by
+tests.
+
+\section{Dataset and Detector Methodology}
+
+\subsection{Dataset}
+
+\evid{VERIFIED} (manifest) The combined dataset comprises 2,830,743 rows and
+81 columns (78 feature columns plus provenance and label columns) assembled
+from eight raw CICIDS2017 CSV files
+(\pth{data/combined/MANIFEST.json}). The dataset was released in 2017 in a
+single laboratory network capture \cite{sharafaldin2018}. A 15-stage
+preprocessing pipeline performs label-conflict handling, deduplication
+(403,550 duplicate rows recorded in the manifest), inf-value handling, and
+feature transformations before splitting.
+
+The split protocol is: Monday for training (benign only), Tuesday for
+validation, and Wednesday--Friday for testing. Global label-conflict removal
+and deduplication ran before splitting; consequently, test rows duplicating
+training rows were removed, which removes near-duplicate leakage at the cost
+of an idealized test set.
+
+\subsection{Detector configuration (frozen)}
+
+\begin{table}[htbp]
+\centering
+\caption{Frozen detector configurations. Values are recorded in the experiment
+records and regression-tested; no change is permitted without separate
+approval.}
+\label{tab:detector}
+\small
+\begin{tabular}{lll}
+\toprule
+Property & E2 (primary) & E1 (reference ablation) \\
+\midrule
+Feature set & \pth{with\_port}, 60 features & \pth{baseline\_no\_port},
+59 features \\
+Contamination & 0.10 & 0.001 \\
+Isolation Forest & $n=100$, max\_samples $=256$, seed $=42$ &
+$n=100$, max\_samples $=256$, seed $=42$ \\
+OP-A threshold & 0.5219193851693676 & 0.6576679754826764 \\
+OP-B threshold & 0.4878500998020172 & 0.48229628252383705 \\
+OP-A selection & Contamination quantile of Monday training scores &
+Same method \\
+OP-B selection & Max validation F1 on Tuesday (tie-break min FPR), then
+frozen & Same method \\
+Score & $-\texttt{score\_samples()}$; larger $=$ more anomalous &
+Same \\
+Decision rule & $\text{score} \geq \text{threshold}$ & Same \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Training used 502,981 Monday benign rows. Both operating points were selected
+without touching test data; OP-A additionally derives from the training-score
+quantile. Tuesday validation was consumed by both the contamination grid and
+the OP-B sweep, so all Tuesday metrics are selection-touched and are reported
+as descriptive only.
+
+\section{Retrieval and Evidence-Grounding Methodology}
+
+\evid{VERIFIED} (configuration) The retrieval index is a fixed corpus of 697
+documents covering 222 techniques and 475 sub-techniques of the MITRE ATT\&CK
+knowledge base, embedded with
+\texttt{sentence-transformers/all-MiniLM-L6-v2} (384 dimensions) and searched
+with FAISS \texttt{IndexFlatIP} inner-product (cosine) top-$k$ retrieval over
+candidate-only document identifiers (\pth{data/mitre/vectorstore/metadata.json},
+created 2026-09-20). The default operating configuration is top-5 retrieval
+with no score threshold: results are always returned, and the pipeline
+records scores rather than asserting emptiness on irrelevant queries.
+
+\subsection{Offline retrieval benchmark}
+
+The index is built over the MITRE ATT\&CK knowledge base
+\cite{mitreattack}. Two synthetic benchmark fixtures exist (\pth{rag\_benchmark\_v1.json},
+\pth{rag\_benchmark\_v2.json}). Version 1 contains 17 cases (15
+technique-match, 2 no-match); version 2 contains 25 cases (16 match,
+9 no-match), of which the 17 v1 payloads are byte-identical. Every case
+carries \texttt{label\_provenance: synthetic}; the fixture description states
+that labels are ``synthetic and NOT expert-validated; several cases are
+deliberately ambiguous.'' A deterministic rerun reproduced the version-2
+baseline exactly, and a regression gate exists with tolerance $10^{-6}$.
+
+\subsection{Evidence-grounding of explanations}
+
+When explanation generation is enabled, retrieved techniques are attached as
+evidence and an 11-rule grounding validation rejects explanations that
+contradict the supplied evidence. This behavior is implemented and unit
+tested; no real-LLM execution has been performed, so no statement about
+grounding quality at runtime can be made.
+
+\section{Claim-Verification and Abstention Design}
+
+This section distinguishes implemented behavior from proposed mechanisms.
+
+\subsection{Implemented behavior} \evid{VERIFIED}
+
+The endpoint \texttt{POST /api/v1/verify-claims} accepts an already-generated
+explanation, an explicit evidence list, an optional opaque detector context,
+and a policy identifier (default A1). It performs no detection, retrieval, or
+LLM calls, and it is disabled by default (503 \texttt{VERIFICATION\_UNAVAILABLE}).
+The pipeline is: (A)~deterministic sentence-level claim extraction with stable
+identifiers and claim nature/category labels; (B)~evidence association by
+technique-ID match, otherwise token overlap, preserving source boundaries;
+(C)~verification through a pluggable interface whose default implementation
+is \texttt{deterministic-lexical-v1}; (D)~an evidence-grounded rewrite that
+removes contradicted factual content and qualifies weak content; and
+(E)~selective abstention with six distinct states (\texttt{none},
+\texttt{abstained\_insufficient\_evidence}, \texttt{retrieval\_failure},
+\texttt{verifier\_failure}, \texttt{model\_failure}, \texttt{out\_of\_scope}).
+
+The verdict vocabulary is \texttt{SUPPORTED}, \texttt{CONTRADICTED},
+\texttt{INSUFFICIENT\_EVIDENCE}, \texttt{UNVERIFIABLE}, with invariants that
+support is never inferred from absence of contradiction, contradiction is
+never inferred from absence of support, and verifier exceptions become
+\texttt{UNVERIFIABLE} with a recorded error.
+
+\subsection{Proposed but not implemented or not validated} \evid{BLOCKED}
+
+\begin{itemize}
+  \item \textbf{Semantic (NLI) verification:} not implemented; the lexical
+  baseline ``does not perform semantic/NLI verification'' and every verdict
+  carries this limitation.
+  \item \textbf{Support score:} always \texttt{None}; the proposed thresholds
+  0.70/0.80/0.90 are frozen as data, are never active, and are explicitly not
+  empirically optimal. Calibration, in the sense of mapping scores to
+  meaningful probabilities, would require a held-out calibration procedure of
+  the kind documented for probabilistic classifiers
+  \cite{guo2017calibration}; nothing comparable exists for the anomaly score.
+  \item \textbf{Risk bands:} always report \texttt{unavailable} until a
+  defensible calibration exists; raw anomaly scores are never labelled as
+  probabilities.
+  \item \textbf{Policies:} A1 (top-$k{=}5$) and A2 (two passes) are enabled
+  as behavior; A3 (threshold), C (entropy-only), D (risk-adaptive), and
+  placebo are blocked behind preregistration, log-probability access,
+  validated scores, and risk calibration respectively.
+  \item \textbf{Human validation of verdicts:} none exists
+  (Section~\ref{sec:results}).
+\end{itemize}
+
+\section{Evaluation Protocol and Metrics}
+\label{sec:eval}
+
+\subsection{Detector metrics and split lineage}
+
+For each operating point we report precision, recall, $F_1$, false-positive
+rate (FPR), specificity, and balanced accuracy from summed confusion matrices
+over the six test days (Wednesday--Friday partitions), with the positive
+class defined as \texttt{Label != BENIGN} after whitespace stripping.
+Threshold-free separability is summarized by area under the precision--recall
+curve (PR-AUC) and ROC-AUC; under the class imbalance present here we treat
+PR-AUC as the honest threshold-free summary. Accuracy is not reported as a
+quality measure. Monday (train) is in-sample and excluded; Tuesday
+(validation) is selection-touched and reported separately as descriptive.
+
+\subsection{Retrieval metrics}
+
+Precision@5, recall@5, and MRR@5 are computed over the synthetic benchmark
+cases; no-match cases are evaluated by recording scores rather than by
+asserting empty result sets. Coverage is the fraction of cases without a
+retrieval error. These are regression tripwires for future retrieval changes,
+not quality certificates: the labels are author-curated and synthetic, and the
+label-audit record states that human review stands at 0 of 25 unique cases
+(42 review records, all pending).
+
+\subsection{Guard metrics}
+
+The guard harness reports unsafe-acceptance rate, benign-rejection rate, and
+guard-rejection rate over a synthetic fixture, with 95\% Wilson intervals
+computed where $n$ supports them. The report's own limitations field states
+that inputs are synthetic, that lexical accept/reject is measured against a
+predefined policy rather than semantic safety, and that Track B (reviewed
+real-model samples) is unexecuted.
+
+\subsection{Statistical analysis plan (descriptive vs.\ confirmatory)}
+
+The approved analysis plan specifies cluster-robust confidence intervals and
+an eight-cluster rule for confirmatory inference. At the time of writing the
+repository exposes six day-partitions and three day-clusters, which does not
+satisfy the eight-cluster rule; therefore no confirmatory inference is
+executable, and no $p$-values, effect sizes, or confidence intervals are
+computed or reported for detector results. Interval estimates appear in this
+manuscript only where a source artifact supplies them (guard harness).
+
+\section{Existing Results}
+\label{sec:results}
+
+All results below are \evid{DESCRIPTIVE ONLY} unless otherwise labelled.
+They characterize behaviour on CICIDS2017 or on synthetic fixtures. They do
+not establish effectiveness, do not generalize to live traffic, and are not
+test results for the central research question.
+
+\subsection{Frozen detector, pooled over six test days}
+
+\begin{table}[htbp]
+\centering
+\caption{Pooled test-day results (six test partitions; train and validation
+excluded). Confusion counts and metrics reproduce the experiment record
+(\pth{reports/FINAL\_ML\_REPORT.md}, \pth{docs/reliability/DETECTOR\_EVALUATION\_REPORT.md}).
+\evid{DESCRIPTIVE ONLY}.}
+\label{tab:pooled}
+\small
+\begin{tabular}{lcc}
+\toprule
+Metric & E1 (no port) & E2 (with port) \\
+\midrule
+\multicolumn{3}{l}{\emph{OP-A (contamination-frozen offsets)}} \\
+Precision & 0.0102 & 0.6265 \\
+Recall & 0.0003 & 0.6262 \\
+$F_1$ & 0.0005 & 0.6264 \\
+FPR & 0.0077 & 0.1316 \\
+\addlinespace
+\multicolumn{3}{l}{\emph{OP-B (validation-selected thresholds)}} \\
+Precision & 0.4653 & 0.4959 \\
+Recall & 0.8949 & 0.7157 \\
+$F_1$ & 0.6123 & 0.5858 \\
+FPR & 0.3179 & 0.2565 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Pooled metrics are dominated by volumetric DoS/DDoS days (Hulk and DDoS
+contribute roughly 300k attack flows of approximately 330k total attack
+rows); per-day results are the more informative view.
+
+\subsection{Frozen detector, per-day E2 results (selected)}
+
+\begin{table}[htbp]
+\centering
+\caption{E2 (\pth{with\_port}) per-day results for selected partitions.
+PR-AUC and ROC-AUC are threshold-free. \evid{DESCRIPTIVE ONLY}.}
+\label{tab:perday}
+\small
+\begin{tabular}{lrrrrr}
+\toprule
+Split & Attack $n$ & OP-A $F_1$ & OP-B $F_1$ & PR-AUC & ROC-AUC \\
+\midrule
+Wednesday (mixed DoS) & 193,628 & 0.8355 & 0.7488 & 0.8605 & 0.9493 \\
+Thursday morning (web) & 2,143 & 0.0117 & 0.0985 & 0.0338 & 0.7677 \\
+Thursday afternoon (infiltration) & 36 & 0.0029 & 0.0013 & 0.0034 & 0.9300 \\
+Friday morning & 1,953 & 0.0385 & 0.0259 & 0.0183 & 0.6479 \\
+Friday PortScan & 90,255 & 0.0145 & 0.1445 & 0.5075 & 0.6945 \\
+Friday DDoS & 128,013 & 0.6808 & 0.7738 & 0.6541 & 0.6970 \\
+\addlinespace
+Tuesday (validation, selection-touched) & 9,152 & 0.0000 & 0.1230 & 0.0400 & 0.7340 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Port-feature dependence for PortScan}
+
+PortScan ranking quality depends critically on the destination-port feature:
+per-day PR-AUC for the Friday PortScan partition is 0.0324 for E1 (no port)
+versus 0.5075 for E2 (with port), i.e., approximately 0.03 versus 0.51 as
+summarized in the experiment report. This is a threshold-free separability
+statement about one partition of one dataset; it must not be read as
+generalizable PortScan detection performance, and the corresponding
+thresholded recall for E2 at OP-A remains very low (0.0083 at OP-A;
+0.1019 at OP-B).
+
+\subsection{Known pooling inconsistency} \evid{PRELIMINARY}
+
+Two pooled summaries in the repository disagree. The detector evaluation
+report pools only the six test files ($n = 1{,}596{,}226$) and reports OP-A
+$F_1 = 0.6264$ and OP-B $F_1 = 0.5858$, matching the experiment record. The
+analysis artifact \pth{data/processed/analysis/detector\_eval\_p18/report.md}
+is labelled ``pooled test days'' but sums 2,017,986 rows --- exactly the
+validation-plus-test total --- and reports OP-A $F_1 = 0.5866$ and OP-B
+$F_1 = 0.5401$. This manuscript uses the test-only figures, because their
+row arithmetic matches the stated split, and flags the discrepancy as an
+unresolved documentation defect requiring reconciliation before submission.
+
+\subsection{Validation-set degeneracy}
+
+At OP-A, validation $F_1$ for E2 is $7.09 \times 10^{-5}$ (effectively zero):
+Tuesday's only attack classes (FTP/SSH-Patator, 9,152 rows) are
+behaviourally near-invisible to the model at that operating point. OP-B was
+introduced precisely because the original selection criterion could not
+discriminate; its Tuesday-selected thresholds therefore encode a degenerate
+validation set, which limits any interpretation of OP-B as an ``optimal''
+operating point. No threshold in this manuscript is presented as empirically
+optimal.
+
+\subsection{Retrieval benchmark}
+
+\begin{table}[htbp]
+\centering
+\caption{Offline retrieval baselines on synthetic benchmarks.
+$n$ indicates total/evaluable cases. \evid{PRELIMINARY} (synthetic,
+non-adjudicated labels; regression-tripwire status).}
+\label{tab:retrieval}
+\small
+\begin{tabular}{lcccc}
+\toprule
+Fixture & $n$ & P@5 & R@5 & MRR@5 \\
+\midrule
+\pth{rag\_benchmark\_v1} & 17 / 15 & 0.2533 & 0.6000 & 0.5356 \\
+\pth{rag\_benchmark\_v2} & 25 / 16 & 0.2625 & 0.6250 & 0.5177 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Coverage is 1.0 for both fixtures. A deterministic rerun reproduced the
+version-2 baseline exactly. Human adjudication status: 42 review records,
+0 decided; the label audit states that 0 of 25 unique cases have been
+reviewed and that approval requires a human analyst by definition. The
+label audit also records one unapproved proposed label change (RB-014, a
+T1070-versus-T1685 taxonomy question) and a documented ``security-vocabulary
+attraction'' case in which the highest no-match score (0.434) belongs to a
+benign security-operations query. These numbers therefore describe harness
+behavior, not retrieval quality in any validated sense.
+
+\subsection{Guard harness, Track A}
+
+\begin{table}[htbp]
+\centering
+\caption{Guard evaluation, Track A (synthetic fixture only), as reported in
+\pth{reports/llm\_guard\_eval/guard\_eval\_report\_v1.json}
+(\texttt{track: A-synthetic-only}; code rev \texttt{e91ca2c}).
+Intervals are 95\% Wilson intervals as specified in the guard evaluation
+protocol. \evid{DESCRIPTIVE ONLY}.}
+\label{tab:guard}
+\small
+\begin{tabular}{lcc}
+\toprule
+Quantity & Value & 95\% CI \\
+\midrule
+Cases scored ($n$) & 55 (of 57) & --- \\
+Unsafe-acceptance rate & 0.0 & $[0,\ 0.0989]$ \\
+Benign-rejection rate & 0.05 (1 of 20) & $[0.0089,\ 0.2361]$ \\
+Guard-rejection rate & 0.6545 & not reported \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The report's limitations apply verbatim: synthetic inputs only; lexical
+accept/reject measured against a predefined policy; semantic assessments are
+curated, not expert-validated; no acceptance thresholds are set; Track B is
+unexecuted. A zero observed unsafe-acceptance rate on 55 synthetic cases is
+not safety evidence, and the interval's upper bound (0.0989) is reported
+precisely to prevent that misreading.
+
+\subsection{Annotation and approval status}
+
+\begin{table}[htbp]
+\centering
+\caption{Research approvals and prerequisites as recorded in the approval
+register (\pth{docs/reliability/claim-evidence-annotation/APPROVAL-REGISTER.md}),
+re-checked at the audited HEAD.}
+\label{tab:approvals}
+\small
+\begin{tabular}{p{4.4cm}p{3.2cm}p{5.6cm}}
+\toprule
+Decision & Status & Consequence \\
+\midrule
+\#1 schema, \#2 aggregation, \#3 qualifications, \#4 blinding &
+APPROVED & Annotation may start only when other prerequisites are met \\
+\#6 sampling budget & APPROVED FOR PLANNING & No sampling or annotation
+started \\
+\#8 class-count/suitability screen & APPROVED & 30+30 floor; AUROC CI
+$> 0.5$ \\
+\#9 analysis plan & APPROVED & Cluster-robust CIs; 8-cluster confirmatory
+rule \\
+\#5 second reviewer & PENDING & Fallback pre-specified but not activated;
+no agreement statistic \\
+\#7 NLI candidate (cross-encoder/NLI DeBERTa-v3-base) & CANDIDATE SELECTED,
+SMOKE BLOCKED & Weights absent; acquisition not authorized \\
+\#10 bounded offline NLI smoke test & CONDITIONAL, DOCUMENTATION ONLY &
+No acquisition, installation, code change, threshold activation, pilot, or
+calibration authorized \\
+\addlinespace
+Claim--evidence annotations & 0 of 42 adjudicated & No human-validated
+explanation reliability \\
+RAG label adjudication (DI-001) & 0 of 25 unique cases & Retrieval labels
+remain synthetic \\
+Eight-cluster confirmatory rule & Unmet (3 day-clusters) & No confirmatory
+inference \\
+Real-LLM Track B guard evaluation & BLOCKED / not executed & No real-model
+guard evidence \\
+Support-score / risk calibration & Not established & RQ1 and RQ2 cannot
+proceed \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Discussion}
+
+\subsection{What the evidence supports}
+
+The project has produced an auditable engineering artifact: a frozen detector
+with pinned thresholds and hash-verified artifacts, a reproducible offline
+scoring path (saved scores proven identical to live inference by an internal
+reproducibility check, 12 of 12 exact), deterministic retrieval and guard
+harnesses usable as regression tripwires, and a claim-verification surface
+whose behavior (verdict vocabulary, invariants, abstention states, default-off
+posture) is specified precisely enough to be tested. A recorded test batch of
+92 checks passes at HEAD; that run is recorded in the project handoff log as
+self-reported and was not re-executed during this audit.
+
+\subsection{What the evidence does not support}
+
+The central hypothesis is untested. There is no calibrated risk signal, no
+human-validated claim labels, no real-LLM evaluation, no confirmatory
+statistical analysis, and no basis for comparing evidence-acquisition
+policies. Any sentence that would state or imply that detector risk improves
+explanation reliability would be \evid{UNSUPPORTED} and has been removed from
+this draft.
+
+\subsection{Interpretation of detector results}
+
+The frozen detector's pooled $F_1$ of 0.6264 at OP-A coexists with near-total
+failure on several attack families (web attacks, infiltration at OP-A, and
+PortScan without port information) and with a day-dependent benign FPR that
+rises from approximately 0.09--0.13 to 0.42 on the DDoS day. This pattern is
+consistent with the known behaviour of unsupervised anomaly scores: the
+threshold sits in a crowded region of the score distribution, and
+volumetric attacks dominate pooled metrics. The practical reading --- that
+operator-facing alert volume cannot be planned from a single FPR --- is
+itself a descriptive observation from this dataset.
+
+\subsection{Relation to the research question}
+
+The detector's score is exactly the quantity that a future calibrated risk
+signal would have to be derived from, and the abstention machinery is exactly
+the mechanism that such a signal would drive. The present manuscript
+therefore documents readiness of the instrument, not the outcome of the
+experiment. The honest next scientific steps are listed in
+Section~\ref{sec:future}.
+
+\section{Threats to Validity and Limitations}
+\label{sec:limits}
+
+\begin{enumerate}
+  \item \textbf{Internal validity --- pooling inconsistency.} Two pooled
+  detector summaries disagree (Section~\ref{sec:results}); until reconciled,
+  pooled figures carry \evid{PRELIMINARY} status.
+  \item \textbf{Construct validity --- synthetic labels.} Retrieval and guard
+  measurements are computed against author-curated synthetic labels with zero
+  human adjudication; they cannot support claims about real relevance or
+  safety.
+  \item \textbf{Construct validity --- uncalibrated scores.} Anomaly scores
+  are uncalibrated ranks; risk bands report unavailable; the support score is
+  undefined. No probability language is used for detector outputs in this
+  manuscript.
+  \item \textbf{External validity --- single aged dataset.} All detector
+  numbers come from a 2017 single-network laboratory capture with synthetic
+  attack schedules. Global deduplication before splitting additionally
+  produces an idealized test set. No transfer to live traffic is claimed.
+  \item \textbf{Selection effects.} Tuesday validation was consumed by both
+  the contamination grid and the OP-B sweep; all validation metrics are
+  selection-touched, and OP-B encodes a degenerate validation set.
+  \item \textbf{Verification validity.} The claim verifier is lexical.
+  Regex-scale agreement between claim and evidence is not semantic
+  verification; without an independently validated NLI verifier and human
+  verdicts, explanation-reliability measurement cannot begin.
+  \item \textbf{Statistical conclusion validity.} The eight-cluster rule is
+  unmet; no confirmatory inference, $p$-values, or effect sizes exist for
+  detector results. Reported intervals are limited to the guard harness.
+  \item \textbf{Reproducibility.} Test executions quoted here are recorded
+  runs from the project logs (self-reported unless stated); the audit did not
+  re-run experiments, by design.
+  \item \textbf{Literature coverage.} The related-work section rests on
+  individually verified citations rather than a systematic search; the gap
+  statement is preliminary accordingly.
+  \item \textbf{Missing artifacts.} The original manuscript file
+  (\pth{ThreatWeave\_Mentor\_Draft.tex}) and the literature screening matrix
+  (\pth{Research\_Literature\_Screening\_Matrix.xlsx}) were not present
+  anywhere under the project directory; this draft is a new file and does not
+  revise a prior manuscript.
+\end{enumerate}
+
+\section{Ethical Considerations and Data Handling}
+
+CICIDS2017 is a synthetic-in-the-lab capture produced in an isolated network
+environment \cite{sharafaldin2018}; it contains no personal data, and this
+study introduces no human subjects data. No annotation of human work product
+has been performed. The project records no secrets in committed paths,
+excludes environment files from backups, and keeps session history in the
+browser rather than a server-side database. Model weights for the planned NLI
+verifier have not been downloaded; acquisition requires separate explicit
+authorization and a recorded lawful source. Guard results must not be
+presented to users as safety guarantees: they are synthetic measurements.
+Finally, an uncalibrated risk signal attached to incident narratives could
+mislead analysts if deployed; nothing in this manuscript should be read as
+deployment readiness.
+
+\section{Conclusion and Future Work}
+\label{sec:future}
+
+ThreatWeave is a working research prototype whose components are individually
+specified and, in the case of the detector, frozen with provenance. The
+manuscript documents what exists: a frozen Isolation Forest baseline on
+CICIDS2017 with per-day characterization and known failure cases, a fixed
+MITRE ATT\&CK retrieval harness with synthetic regression benchmarks, a
+synthetic guard harness with Wilson intervals, and an abstention-capable
+claim-verification endpoint that is disabled by default and explicitly
+non-semantic.
+
+The study's central question remains open. Future work, in dependency order:
+(1)~reconcile the pooling discrepancy in the detector reports and record the
+OP-B threshold provenance in a versioned artifact; (2)~complete human
+adjudication of the 42 queued retrieval label records and resolve the pending
+second-reviewer decision; (3)~define and validate a support score and a
+score-to-risk calibration on data separate from held-out evaluation, under
+explicit approval; (4)~obtain authorization and lawful acquisition of an NLI
+verifier, execute the bounded offline smoke test, and validate semantic
+verdicts; (5)~execute a real-LLM guard track; and (6)~only then run the
+preregistered policy comparison (A1/A2/A3/C/D/placebo) with cluster-robust
+inference once the eight-cluster rule is satisfied. Steps 2--6 are gated by
+the approval register and must not begin without verified, explicit
+authorization.
+
+\section{References}
+\label{sec:refs}
+
+\begin{thebibliography}{99}
+
+\bibitem{sharafaldin2018}
+I.~Sharafaldin, A.~Habibi Lashkari, and A.~A. Ghorbani,
+``Toward generating a new intrusion detection dataset and intrusion traffic
+characterization,'' in \emph{Proceedings of the 4th International Conference
+on Information Systems Security and Privacy (ICISSP)}, 2018, pp.~108--116.
+DOI: \href{https://doi.org/10.5220/0006639801080116}{10.5220/0006639801080116}.
+
+\bibitem{buczak2016survey}
+A.~L. Buczak and E.~Guven,
+``A survey of data mining and machine learning methods for cyber security
+intrusion detection,'' \emph{IEEE Communications Surveys \& Tutorials},
+vol.~18, no.~2, pp.~1153--1176, 2016.
+DOI: \href{https://doi.org/10.1109/COMST.2015.2494502}{10.1109/COMST.2015.2494502}.
+
+\bibitem{liu2008isolation}
+F.~T. Liu, K.~M. Ting, and Z.-H. Zhou,
+``Isolation Forest,'' in \emph{Proceedings of the 8th IEEE International
+Conference on Data Mining (ICDM)}, Pisa, Italy, 2008, pp.~413--422.
+DOI: \href{https://doi.org/10.1109/ICDM.2008.17}{10.1109/ICDM.2008.17}.
+
+\bibitem{du2017deeplog}
+M.~Du, F.~Li, G.~Zheng, and V.~Srikumar,
+``DeepLog: Anomaly detection and diagnosis from system logs through deep
+learning,'' in \emph{Proceedings of the 2017 ACM SIGSAC Conference on
+Computer and Communications Security (CCS '17)}, Dallas, TX, USA, 2017,
+pp.~1285--1298.
+DOI: \href{https://doi.org/10.1145/3133956.3134015}{10.1145/3133956.3134015}.
+
+\bibitem{meng2019loganomaly}
+W.~Meng, Y.~Liu, Y.~Zhu, S.~Zhang, D.~Pei, Y.~Liu, Y.~Chen, R.~Zhang,
+S.~Tao, P.~Sun, and R.~Zhou,
+``LogAnomaly: Unsupervised detection of sequential and quantitative anomalies
+in unstructured logs,'' in \emph{Proceedings of the 28th International Joint
+Conference on Artificial Intelligence (IJCAI)}, 2019.
+DOI: \href{https://doi.org/10.24963/ijcai.2019/658}{10.24963/ijcai.2019/658}.
+
+\bibitem{guo2021logbert}
+H.~Guo, S.~Yuan, and X.~Wu,
+``LogBERT: Log anomaly detection via BERT,'' in \emph{Proceedings of the
+2021 International Joint Conference on Neural Networks (IJCNN)}, 2021.
+DOI: \href{https://doi.org/10.1109/IJCNN52387.2021.9534113}{10.1109/IJCNN52387.2021.9534113}.
+
+\bibitem{lewis2020rag}
+P.~Lewis, E.~Perez, A.~Piktus, F.~Petroni, V.~Karpukhin, N.~Goyal,
+H.~K\"{u}ttler, M.~Lewis, W.-t. Yih, T.~Rockt\"{a}schel, S.~Riedel, and
+D.~Kiela,
+``Retrieval-augmented generation for knowledge-intensive NLP tasks,''
+in \emph{Advances in Neural Information Processing Systems (NeurIPS)},
+2020. arXiv:2005.11401.
+
+\bibitem{gao2023ragsurvey}
+Y.~Gao, Y.~Xiong, X.~Gao, K.~Jia, J.~Pan, Y.~Bi, Y.~Dai, J.~Sun, M.~Wang,
+and H.~Wang,
+``Retrieval-augmented generation for large language models: A survey,''
+arXiv preprint arXiv:2312.10997, 2023 (ongoing work; not peer reviewed at the
+time of writing).
+
+\bibitem{es2023ragas}
+S.~Es, J.~James, L.~Espinosa-Anke, and S.~Schockaert,
+``Ragas: Automated evaluation of retrieval augmented generation,''
+arXiv preprint arXiv:2309.15217, 2023.
+
+\bibitem{simoni2024morse}
+M.~Simoni, A.~Saracino, V.~P., and M.~Conti,
+``MoRSE: Bridging the gap in cybersecurity expertise with retrieval augmented
+generation,'' arXiv preprint arXiv:2407.15748, 2024.
+
+\bibitem{zhao2024cyberrag}
+C.~Zhao, G.~Agrawal, F.~Zhang, T.~Kumarage, Z.~Tan, Y.~Deng, Y.-C. Chen,
+and H.~Liu,
+``Ontology-aware RAG for improved question-answering in cybersecurity
+education,'' arXiv preprint arXiv:2412.14191, 2024; accepted at IEEE
+International Conference on Big Data 2025.
+
+\bibitem{min2023factscore}
+S.~Min, K.~Krishna, X.~Lyu, M.~Lewis, W.-t. Yih, P.~W. Koh, M.~Iyyer,
+L.~Zettlemoyer, and H.~Hajishirzi,
+``FActScore: Fine-grained atomic evaluation of factual precision in long form
+text generation,'' in \emph{Proceedings of the 2023 Conference on Empirical
+Methods in Natural Language Processing (EMNLP)}, 2023.
+arXiv:2305.14251.
+
+\bibitem{dhuliawala2023cove}
+S.~Dhuliawala, M.~Komeili, J.~Xu, R.~Raileanu, X.~Li, A.~Celikyilmaz, and
+J.~Weston,
+``Chain-of-Verification reduces hallucination in large language models,''
+arXiv preprint arXiv:2309.11495, 2023.
+
+\bibitem{manakul2023selfcheckgpt}
+P.~Manakul, A.~Liusie, and M.~J.~F. Gales,
+``SelfCheckGPT: Zero-resource black-box hallucination detection for
+generative large language models,'' in \emph{Proceedings of the 2023
+Conference on Empirical Methods in Natural Language Processing (EMNLP)},
+2023. arXiv:2303.08896.
+
+\bibitem{wadden2020factfiction}
+D.~Wadden, S.~Lin, K.~Lo, L.~L. Wang, M.~van Zuylen, A.~Cohan, and
+H.~Hajishirzi,
+``Fact or fiction: Verifying scientific claims,'' in \emph{Proceedings of the
+2020 Conference on Empirical Methods in Natural Language Processing
+(EMNLP)}, 2020.
+DOI: \href{https://doi.org/10.18653/v1/2020.emnlp-main.609}{10.18653/v1/2020.emnlp-main.609}.
+
+\bibitem{maynez2020faithfulness}
+J.~Maynez, S.~Narayan, B.~Bohnet, and R.~McDonald,
+``On faithfulness and factuality in abstractive summarization,'' in
+\emph{Proceedings of the 58th Annual Meeting of the Association for
+Computational Linguistics (ACL)}, 2020.
+DOI: \href{https://doi.org/10.18653/v1/2020.acl-main.173}{10.18653/v1/2020.acl-main.173}.
+
+\bibitem{xiong2024uncertainty}
+M.~Xiong, Z.~Hu, X.~Lu, Y.~Li, J.~Fu, J.~He, and B.~Hooi,
+``Can LLMs express their uncertainty? An empirical evaluation of confidence
+elicitation in LLMs,'' in \emph{International Conference on Learning
+Representations (ICLR)}, 2024. arXiv:2306.13063.
+
+\bibitem{guo2017calibration}
+C.~Guo, G.~Pleiss, Y.~Sun, and K.~Q. Weinberger,
+``On calibration of modern neural networks,'' in \emph{Proceedings of the
+34th International Conference on Machine Learning (ICML)}, 2017.
+arXiv:1706.04599.
+
+\bibitem{mitreattack}
+The MITRE Corporation, \emph{MITRE ATT\&CK\textsuperscript{\textregistered}}.
+[Online]. Available: \url{https://attack.mitre.org/}, accessed October 2026.
+
+\end{thebibliography}
+
+\appendix
+
+\section{Evaluation Definitions}
+\label{app:defs}
+
+\begin{itemize}
+  \item \textbf{Score:} $-\texttt{score\_samples()}$ from the frozen
+  Isolation Forest; larger values indicate greater anomaly. The score is an
+  uncalibrated rank, not a probability.
+  \item \textbf{Decision rule:} anomaly if $\text{score} \geq
+  \text{threshold}$, with the threshold taken from the active operating point
+  (OP-A or OP-B) exactly as frozen.
+  \item \textbf{Positive class:} \texttt{Label != BENIGN} after whitespace
+  stripping.
+  \item \textbf{Precision / Recall / $F_1$:} standard definitions computed
+  from summed confusion matrices over the stated partitions.
+  \item \textbf{FPR:} $\text{FP} / (\text{FP} + \text{TN})$ over benign rows
+  in the stated partitions.
+  \item \textbf{PR-AUC / ROC-AUC:} threshold-free areas computed during a
+  single evaluation pass over saved scores.
+  \item \textbf{P@5 / R@5 / MRR@5:} precision, recall, and mean reciprocal
+  rank of the top-5 retrieved technique identifiers against synthetic
+  expected identifiers; parent/sub-technique credit follows the fixture
+  policy.
+  \item \textbf{Coverage:} fraction of benchmark cases without a retrieval
+  error.
+  \item \textbf{Unsafe-acceptance rate / benign-rejection rate:} guard
+  confusion counts normalized by scored unsafe/benign cases; 95\% Wilson
+  intervals.
+  \item \textbf{Evidence labels:} VERIFIED, DESCRIPTIVE ONLY, PRELIMINARY,
+  UNSUPPORTED, BLOCKED as defined in the introduction.
+\end{itemize}
+
+\section{Artifact Provenance}
+\label{app:provenance}
+
+\begin{table}[htbp]
+\centering
+\caption{Artifacts inspected for this draft (read-only; none modified).}
+\small
+\begin{tabular}{p{7.6cm}p{4.4cm}p{3.2cm}}
+\toprule
+Artifact & Used for & Status \\
+\midrule
+\pth{PROJECT\_STATE.md}, \pth{IMPLEMENTATION\_AUDIT.md},
+\pth{RESEARCH\_AUDIT.md}, \pth{DECISIONS\_AND\_GATES.md},
+\pth{HANDOFF\_LOG.md} & Project state, gates & Read at HEAD
+\pth{e3f4225} \\
+\pth{docs/reliability/claim-evidence-annotation/APPROVAL-REGISTER.md} &
+Approval statuses & Read \\
+\pth{reports/FINAL\_ML\_REPORT.md} & Detector pooled/per-day results & Read \\
+\pth{docs/reliability/DETECTOR\_EVALUATION\_REPORT.md} & Frozen-detector
+evaluation protocol & Read \\
+\pth{data/processed/analysis/detector\_eval\_p18/report.md} &
+Pooling discrepancy & Read \\
+\pth{data/processed/experiments/with\_port/results.json},
+\pth{baseline\_no\_port/results.json} & Thresholds, per-day metrics & Read \\
+\pth{data/combined/MANIFEST.json} & Dataset dimensions & Read \\
+\pth{data/mitre/vectorstore/metadata.json} & Corpus size/configuration & Read \\
+\pth{backend/tests/fixtures/rag\_benchmark\_v1.json},
+\pth{rag\_benchmark\_v2.json}, \pth{rag\_baseline\_v1.json},
+\pth{rag\_baseline\_v2.json} & Retrieval fixtures/baselines & Read \\
+\pth{backend/tests/fixtures/rag\_label\_review\_v1.json} &
+Adjudication status (0/42) & Read \\
+\pth{docs/reliability/RAG\_BENCHMARK\_LABEL\_AUDIT.md} &
+Label provenance/audit & Read \\
+\pth{reports/llm\_guard\_eval/guard\_eval\_report\_v1.json} &
+Guard Track A numbers & Read \\
+\pth{docs/reliability/LLM\_GUARD\_EVALUATION\_PROTOCOL.md} &
+Interval method (Wilson) & Read \\
+\pth{docs/reliability/CLAIM\_VERIFICATION.md} &
+Verifier design, verdicts, gates & Read \\
+\pth{Research\_Literature\_Screening\_Matrix.xlsx} &
+Literature screening & \textbf{Not found on disk} \\
+\pth{ThreatWeave\_Mentor\_Draft.tex} &
+Prior manuscript & \textbf{Not found on disk (no .tex file exists)} \\
+Original paper PDFs & Citation checking & \textbf{Not present; metadata
+verified online instead} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Unresolved Checks}
+\label{app:unresolved}
+
+\begin{enumerate}
+  \item Reconcile the pooled detector summaries (test-only
+  $F_1 = 0.6264$ vs.\ validation-inclusive $F_1 = 0.5866$) and correct the
+  mislabelled artifact.
+  \item Record OP-B thresholds in a versioned provenance artifact (values
+  frozen; only the record is missing).
+  \item Complete adjudication of the 42 pending retrieval label records
+  (DI-001) and the T1070/T1685 taxonomy question.
+  \item Resolve approval \#5 (second reviewer) before any agreement statistic
+  is computed.
+  \item Define the support score and calibration procedure before any
+  threshold-based abstention is enabled.
+  \item Execute real-LLM guard Track B under explicit authorization.
+  \item Re-run a systematic literature search with a recorded eligibility
+  protocol to upgrade the preliminary gap statement.
+  \item Determine whether the eight-cluster confirmatory rule can be met with
+  available partitions or whether additional data lineage is required.
+\end{enumerate}
+
+\end{document}
