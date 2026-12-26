@@ -60,3 +60,9 @@ design-reference/
 
 # Nested Git repository (preserve independently)
 /threatweave-research/
+
+# Excluded local archive, duplicate video, runtime test outputs, and scratch file
+/MENTOR_REVIEW_PACKAGE.zip
+/fhfhfj
+/frontend/public/Video/
+/frontend/test-results/
